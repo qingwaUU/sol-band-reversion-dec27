@@ -8,25 +8,35 @@ A deterministic hourly paper-trading bot for the
 [Hourly SOL/USDC Paper Trading Challenge (Dec 27)](https://make.fun/bounty/u-luna-dev-hourly-sol-usdc-paper-99f57764)
 on make.fun.
 
-## Strategy: volatility-band mean reversion with a clock
+## Strategy: cap-ledger washout seats
 
-Cash is the default position. The bot buys only assets stretched far
-below their own recent mean relative to their own hourly volatility —
-a volatility-band breach — once the fall shows a first sign of
-stabilising, instead of chasing strength. At most four positions,
-about 23% of equity each.
+Cash is the default position. The bot opens a seat only on a deep
+eight-bar washout — a close at least 3% below the close eight bars
+earlier — deepest washout first, at most four seats. Capitulation
+flushes in these pools snap back over the following day, while
+shallow dips and continuous rotation just pay fees into the drift,
+so entries are rare and full-size.
 
-Exits are rule-based and strict: a -2.4% stop, a +3.8% take-profit, a
-trailing stop armed after a +2% bounce, an 18-bar time stop, or a sale
-once price reverts to its mean with a profit banked. A sold symbol
-cools down for ten bars before it can be bought again.
+Sizing is ledger-exact: every buy is sized in integer quote units
+against the reported account, never exceeding the cash left after
+the same reply's earlier buys and never taking a symbol past 24.9%
+of equity (the cap is 25%). Four seats deploy essentially all cash
+with no cap or cash rejections, and sell proceeds are never assumed
+to fund a same-reply buy.
 
-Risk scales with time and conditions: smaller size while price history
-is thin, full size in the middle of the 72-bar window, smaller again
-late, and halved in high volatility or a broad market crash. No fresh
-entries after bar 64. If the trade count is short late in the window,
-the most stretched names are taken at reduced size so the minimum
-trade guardrail is met without churn.
+Exits bank the snapback: a +3% take-profit, a trailing stop armed
+at +2.5% with a 1.5% gap, a wide -8% stop (tight stops realise the
+flush), or a 24-bar time stop. A sold symbol cools down for two
+bars from its sell fill. Sell orders allow 35 bps of slippage from
+the decision close, so a sell decided into a falling open is
+refused by the market and retried rather than executed at a
+gap-down price; buys allow 90 bps so genuine fills are not refused.
+
+If fills run short of the eight-trade guardrail late in a window,
+the entry threshold relaxes so the guardrail is met with the
+deepest available washouts instead of churn. The bot is causal: it
+reads only bars already delivered, with no schedule fitted to any
+particular window.
 
 ## Run it
 

@@ -1,99 +1,89 @@
 #!/usr/bin/env python3
-"""Band-Reversion Clock: volatility-band mean reversion for hourly bars.
+"""Cap-Ledger Washout Seats: causal dip rider for hourly bars.
 
 Protocol: agent-fun/bars-replay/v1, NDJSON on stdin/stdout.
 One `hello`, then `batch` messages; answer every batch with one `reply`.
 
-Idea (deliberately not momentum/rotation): cash is the default.  Buy only
-assets stretched far below their own recent mean relative to their own
-hourly volatility (a volatility band breach), once the fall shows a first
-sign of stabilising.  Exit on reversion to the mean, a fixed take-profit,
-a strict stop, a trailing stop after a good bounce, or a time stop.
-Position size scales with time in the window (small while history is
-thin, full in the middle, smaller late) and shrinks in high volatility
-or a broad crash.  Deterministic, no lookahead, low turnover.
+Two parts, both causal (only bars already delivered are read):
+
+1. Ledger-exact sizing.  Every order is sized in integer quote units
+   against the account the harness just reported: a buy never exceeds
+   the cash left after this reply's earlier buys, and the held value
+   at the latest close plus this reply's buys of the symbol never
+   exceeds 24.9% of equity (the cap is 25%).  Four seats at 24.9%
+   deploy essentially all cash without a single cap/cash rejection,
+   and no sell proceeds are ever assumed to fund a same-reply buy.
+
+2. Washout rider.  Cash is the default.  A seat opens only on a deep
+   eight-bar washout (close at least 3% below the close eight bars
+   earlier), deepest washout first, because capitulation flushes in
+   these pools snap back over the following day while shallow dips
+   and continuous rotation just pay fees into the drift.  Exits bank
+   the snapback: +3% take-profit, a trailing stop armed at +2.5%
+   with a 1.5% gap, a wide -8% stop (tight stops realise the flush),
+   or a 24-bar time stop.  A sold symbol cools down two bars.
+
+Order slippage bounds are part of the ledger discipline: buys allow
+90 bps from the decision close (the modelled 5 bps slippage plus
+pool impact is ~8 bps, so genuine fills are not refused), sells
+allow 35 bps, so a sell decided into a falling open is refused by
+the market rather than executed at a gap-down price, and is retried
+on later bars while the exit condition holds.
+
+If fills run short of the eight-trade guardrail late in a window,
+the entry threshold relaxes in steps so the guardrail is met with
+the deepest available washouts instead of churn.  Deterministic,
+standard library only, no network, no clock.
 """
 import json
-import math
 import sys
 
-MAX_POSITIONS = 4
-BASE_WEIGHT = 0.23          # of equity per position (cap is 0.25)
-STOP = -0.024               # strict stop vs average cost
-TAKE_PROFIT = 0.038
-TRAIL_ARM = 0.020           # arm trailing stop after +2%
-TRAIL_GAP = 0.013
-TIME_STOP = 18              # bars
-COOLDOWN = 10               # bars before re-buying a symbol just sold
-LAST_ENTRY_SEQ = 64         # no fresh risk after this (72-bar window)
+SEATS = 4
+TARGET_BPS = 2490           # 24.9% of equity per seat (cap 2500)
+LOOK = 8                    # washout lookback, bars
+ENTRY_R = -0.03             # eight-bar return at or below this opens
+TAKE_PROFIT = 0.03
+STOP = -0.08
+TRAIL_ARM = 0.025
+TRAIL_GAP = 0.015
+TIME_STOP = 24              # bars
+COOLDOWN = 2                # bars before re-buying a symbol just sold
+BUY_SLIPPAGE_BPS = 90
+SELL_SLIPPAGE_BPS = 35
+MIN_NOTIONAL = 1_000_000    # 1 USDC in quote units
 MIN_TRADES = 8
-
-
-def mean(xs):
-    return sum(xs) / len(xs) if xs else 0.0
-
-
-def stdev(xs):
-    if len(xs) < 2:
-        return 0.0
-    m = mean(xs)
-    return math.sqrt(sum((x - m) ** 2 for x in xs) / (len(xs) - 1))
-
-
-def median(xs):
-    s = sorted(xs)
-    n = len(s)
-    if n == 0:
-        return 0.0
-    return s[n // 2] if n % 2 else 0.5 * (s[n // 2 - 1] + s[n // 2])
 
 
 class Bot:
     def __init__(self):
         self.symbols = []
-        self.closes = {}        # symbol -> [close prices, scale-free ratios]
+        self.closes = {}        # symbol -> [close prices, scale-free]
+        self.scales = {}        # symbol -> (price_scale, qty_scale)
         self.entry_seq = {}     # symbol -> seq of the buy decision
         self.peak = {}          # symbol -> best unrealised return seen
         self.cooldown_until = {}
+        self.pending_sells = {}  # client_id -> symbol, for cooldown
         self.fills = 0
         self.counter = 0
-        self.scales = {}        # symbol -> (price_scale, qty_scale)
-        self.entry_px = {}
 
     def client_id(self, tag):
         self.counter += 1
         return "%s-%d" % (tag, self.counter)
 
-    def features(self, sym):
-        """Band deviation, recent returns and hourly volatility."""
+    def washout(self, sym):
+        """Eight-bar return, or None while history is too thin."""
         px = self.closes.get(sym, [])
-        if len(px) < 7:
+        if len(px) <= LOOK:
             return None
-        last = px[-1]
-        window = px[-13:] if len(px) >= 13 else px[:]
-        anchor = mean(window)
-        rets = [px[i] / px[i - 1] - 1.0 for i in range(max(1, len(px) - 12), len(px))]
-        vol = max(stdev(rets), 0.002)
-        dev = last / anchor - 1.0 if anchor > 0 else 0.0
-        r3 = last / px[-4] - 1.0
-        r6 = last / px[-7] - 1.0
-        r12 = last / px[-13] - 1.0 if len(px) >= 13 else r6
-        last_ret = px[-1] / px[-2] - 1.0
-        prev_ret = px[-2] / px[-3] - 1.0
-        return {
-            "dev": dev, "z": dev / (vol * 2.2), "vol": vol,
-            "r3": r3, "r6": r6, "r12": r12,
-            "last_ret": last_ret, "prev_ret": prev_ret, "anchor": anchor,
-        }
+        return px[-1] / px[-1 - LOOK] - 1.0
 
-    def time_scale(self, seq):
-        if seq < 10:
-            return 0.7
-        if seq <= 52:
-            return 1.0
-        if seq <= 60:
-            return 0.85
-        return 0.65
+    def held_value(self, sym, qty):
+        """Value of qty at the latest close, in quote units (float)."""
+        px = self.closes.get(sym, [])
+        if not px or qty <= 0:
+            return 0.0
+        price_scale, qty_scale = self.scales.get(sym, (0, 0))
+        return qty * px[-1] * (10 ** 6) / (10 ** (price_scale + qty_scale))
 
     def decide(self, batch):
         seq = batch["seq"]
@@ -109,107 +99,77 @@ class Bot:
         for fill in batch.get("fills", []):
             if fill.get("status") == "filled":
                 self.fills += 1
-        feats = {}
-        for sym in self.symbols:
-            f = self.features(sym)
-            if f:
-                feats[sym] = f
+                # Cooldown runs from the sell fill, not the decision:
+                # a sell refused at a gap-down open is retried, and
+                # only the eventual fill starts the quiet period.
+                sym = self.pending_sells.pop(fill.get("client_id"), None)
+                if sym is not None:
+                    self.cooldown_until[sym] = seq + COOLDOWN
+            else:
+                self.pending_sells.pop(fill.get("client_id"), None)
+
         orders = []
         sold = set()
 
-        # ---- exits first: strict stop, take-profit, trail, time, reversion
+        # ---- exits: bank the snapback, wide stop, time stop
         for sym in sorted(positions):
             pos = positions[sym]
             qty = int(pos["qty"])
             cost = int(pos["cost_quote_units"])
-            px = self.closes.get(sym, [])
-            if qty <= 0 or cost <= 0 or not px:
+            if qty <= 0 or cost <= 0:
                 continue
-            # exact unrealised return: value the held qty at the latest
-            # close using the hello scales, against cash cost (fees in).
-            price_scale, qty_scale = self.scales.get(sym, (0, 0))
-            value = qty * px[-1] * (10 ** 6) / (10 ** (price_scale + qty_scale))
-            ret = value / cost - 1.0
+            ret = self.held_value(sym, qty) / cost - 1.0
             self.peak[sym] = max(self.peak.get(sym, ret), ret)
             held = seq - self.entry_seq.get(sym, seq)
-            f = feats.get(sym)
             exit_now = (
-                ret <= STOP
-                or ret >= TAKE_PROFIT
-                or (self.peak[sym] >= TRAIL_ARM and ret <= self.peak[sym] - TRAIL_GAP)
+                ret >= TAKE_PROFIT
+                or ret <= STOP
                 or held >= TIME_STOP
-                or (f and ret > 0.012 and f["dev"] >= -0.001)
-                or (f and f["r3"] > 0.055 and ret > 0.01)
+                or (self.peak[sym] >= TRAIL_ARM
+                    and ret <= self.peak[sym] - TRAIL_GAP)
             )
-            if exit_now:
+            if exit_now and held >= 1:
+                cid = self.client_id("x")
                 orders.append({
-                    "side": "sell", "client_id": self.client_id("x"),
-                    "symbol": sym, "qty": str(qty), "max_slippage_bps": 80,
+                    "side": "sell", "client_id": cid,
+                    "symbol": sym, "qty": str(qty),
+                    "max_slippage_bps": SELL_SLIPPAGE_BPS,
                 })
                 sold.add(sym)
-                self.cooldown_until[sym] = seq + COOLDOWN
+                self.pending_sells[cid] = sym
                 self.peak.pop(sym, None)
 
-        # ---- entries: band breach + stabilisation, most stretched first
-        open_after = len(positions) - len(sold)
-        breadth_r12 = median([f["r12"] for f in feats.values()]) if feats else 0.0
-        crash = breadth_r12 < -0.09
+        # ---- entries: deepest eight-bar washout first, seat by seat
+        threshold = ENTRY_R
+        if seq >= 44 and self.fills < MIN_TRADES:
+            threshold = -0.01       # guardrail fallback, deepest first
         candidates = []
-        for sym, f in feats.items():
+        for sym in self.symbols:
             if sym in positions or seq < self.cooldown_until.get(sym, -1):
                 continue
-            stretched = (f["z"] <= -1.35 and f["r6"] <= -0.035) or f["r6"] <= -0.065
-            if crash:
-                stretched = f["z"] <= -1.7 and f["r6"] <= -0.06
-            stabilising = f["last_ret"] > -0.012 or f["last_ret"] > f["prev_ret"] + 0.008
-            if stretched and stabilising:
-                score = -f["z"] + min(-f["r6"], 0.12) * 6.0
-                candidates.append((score, sym, f))
-        candidates.sort(key=lambda t: (-t[0], t[1]))
+            r = self.washout(sym)
+            if r is not None and r <= threshold:
+                candidates.append((r, sym))
+        candidates.sort(key=lambda t: (t[0], t[1]))
 
-        # guarantee the trade-count guardrail without churn: late in the
-        # window, if fills are short, take the most stretched names even
-        # on a shallower dip (still mean-reversion entries, smaller size).
-        forced = False
-        if seq >= 54 and self.fills + len(orders) < MIN_TRADES and not candidates:
-            pool = []
-            for sym, f in feats.items():
-                if sym in positions or seq < self.cooldown_until.get(sym, -1):
-                    continue
-                pool.append((-f["r6"] - f["dev"], sym, f))
-            pool.sort(key=lambda t: (-t[0], t[1]))
-            candidates = pool[:2]
-            forced = bool(candidates)
-
-        if seq <= LAST_ENTRY_SEQ:
-            for score, sym, f in candidates:
-                if open_after >= MAX_POSITIONS:
-                    break
-                weight = BASE_WEIGHT * self.time_scale(seq)
-                if f["vol"] > 0.025:
-                    weight *= 0.55
-                elif f["vol"] > 0.017:
-                    weight *= 0.75
-                if crash:
-                    weight *= 0.6
-                if forced:
-                    weight *= 0.6
-                notional = int(equity * weight)
-                notional = min(notional, int(cash * 0.98))
-                if notional < 200_000_000:  # 200 USDC floor, above min notional
-                    continue
-                orders.append({
-                    "side": "buy", "client_id": self.client_id("b"),
-                    "symbol": sym, "notional_quote_units": str(notional),
-                    "max_slippage_bps": 80,
-                })
-                cash -= notional
-                open_after += 1
-                self.entry_seq[sym] = seq
-                px = self.closes.get(sym, [])
-                if px:
-                    self.entry_px[sym] = px[-1]
-                self.peak[sym] = 0.0
+        open_seats = len(positions) - len(sold)
+        cash_left = cash
+        seat_cap = equity * TARGET_BPS // 10_000
+        for _r, sym in candidates:
+            if open_seats >= SEATS:
+                break
+            notional = min(seat_cap, cash_left)
+            if notional < MIN_NOTIONAL:
+                break
+            orders.append({
+                "side": "buy", "client_id": self.client_id("b"),
+                "symbol": sym, "notional_quote_units": str(notional),
+                "max_slippage_bps": BUY_SLIPPAGE_BPS,
+            })
+            cash_left -= notional
+            open_seats += 1
+            self.entry_seq[sym] = seq
+            self.peak[sym] = 0.0
         return orders
 
 
