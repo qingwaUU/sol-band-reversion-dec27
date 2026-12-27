@@ -14,14 +14,18 @@ Two parts, both causal (only bars already delivered are read):
    deploy essentially all cash without a single cap/cash rejection,
    and no sell proceeds are ever assumed to fund a same-reply buy.
 
-2. Washout rider.  Cash is the default.  A seat opens only on a deep
-   eight-bar washout (close at least 3% below the close eight bars
+2. Washout rider.  Cash is the default.  A seat opens on an
+   eight-bar washout (close at least 2% below the close eight bars
    earlier), deepest washout first, because capitulation flushes in
-   these pools snap back over the following day while shallow dips
-   and continuous rotation just pay fees into the drift.  Exits bank
-   the snapback: +3% take-profit, a trailing stop armed at +2.5%
-   with a 1.5% gap, a wide -8% stop (tight stops realise the flush),
-   or a 24-bar time stop.  A sold symbol cools down two bars.
+   these pools snap back over the following day while continuous
+   rotation just pays fees into the drift.  Seat size scales with
+   washout depth: a marginal -2% flush takes half a seat, a -4% or
+   deeper capitulation takes the full 24.9%, so shallow signals do
+   not crowd out deep ones and cash survives for the next flush.
+   Exits let the snapback run instead of banking it early: +5%
+   take-profit, a trailing stop armed at +3% with a 1.5% gap, a
+   wide -8% stop (tight stops realise the flush), or a 24-bar time
+   stop.  A sold symbol cools down two bars.
 
 Order slippage bounds are part of the ledger discipline: buys allow
 90 bps from the decision close (the modelled 5 bps slippage plus
@@ -41,10 +45,11 @@ import sys
 SEATS = 4
 TARGET_BPS = 2490           # 24.9% of equity per seat (cap 2500)
 LOOK = 8                    # washout lookback, bars
-ENTRY_R = -0.03             # eight-bar return at or below this opens
-TAKE_PROFIT = 0.03
+ENTRY_R = -0.02             # eight-bar return at or below this opens
+FULL_DEPTH = -0.04          # washout at or below this takes a full seat
+TAKE_PROFIT = 0.05
 STOP = -0.08
-TRAIL_ARM = 0.025
+TRAIL_ARM = 0.03
 TRAIL_GAP = 0.015
 TIME_STOP = 24              # bars
 COOLDOWN = 2                # bars before re-buying a symbol just sold
@@ -155,10 +160,13 @@ class Bot:
         open_seats = len(positions) - len(sold)
         cash_left = cash
         seat_cap = equity * TARGET_BPS // 10_000
-        for _r, sym in candidates:
+        for r, sym in candidates:
             if open_seats >= SEATS:
                 break
-            notional = min(seat_cap, cash_left)
+            # Depth-proportional sizing: half a seat at the -2% entry
+            # threshold, scaling linearly to a full seat at -4%.
+            depth_frac = min(1.0, max(0.5, r / FULL_DEPTH))
+            notional = min(int(seat_cap * depth_frac), cash_left)
             if notional < MIN_NOTIONAL:
                 break
             orders.append({
