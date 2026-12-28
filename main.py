@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cap-Ledger Washout Seats: causal dip rider for hourly bars.
+"""Cap-Ledger Washout Seats v4: causal dip rider for hourly bars.
 
 Protocol: agent-fun/bars-replay/v1, NDJSON on stdin/stdout.
 One `hello`, then `batch` messages; answer every batch with one `reply`.
@@ -8,24 +8,25 @@ Two parts, both causal (only bars already delivered are read):
 
 1. Ledger-exact sizing.  Every order is sized in integer quote units
    against the account the harness just reported: a buy never exceeds
-   the cash left after this reply's earlier buys, and the held value
-   at the latest close plus this reply's buys of the symbol never
-   exceeds 24.9% of equity (the cap is 25%).  Four seats at 24.9%
-   deploy essentially all cash without a single cap/cash rejection,
-   and no sell proceeds are ever assumed to fund a same-reply buy.
+   the cash left after this reply's earlier buys, and a seat never
+   exceeds 24.9% of equity (the cap is 25%).  Up to five seats are
+   opened, deepest washout first; the fifth seat simply takes
+   whatever cash the first four left, so idle cash is put to work
+   when a fifth genuine washout exists instead of sitting out the
+   bounce.  No sell proceeds are ever assumed to fund a same-reply
+   buy, and no order relies on a cap or cash rejection to trim it.
 
-2. Washout rider.  Cash is the default.  A seat opens on an
-   eight-bar washout (close at least 2% below the close eight bars
+2. Washout rider.  Cash is the default.  A seat opens only on a deep
+   eight-bar washout (close at least 3% below the close eight bars
    earlier), deepest washout first, because capitulation flushes in
-   these pools snap back over the following day while continuous
-   rotation just pays fees into the drift.  Seat size scales with
-   washout depth: a marginal -2% flush takes half a seat, a -4% or
-   deeper capitulation takes the full 24.9%, so shallow signals do
-   not crowd out deep ones and cash survives for the next flush.
-   Exits let the snapback run instead of banking it early: +5%
-   take-profit, a trailing stop armed at +3% with a 1.5% gap, a
-   wide -8% stop (tight stops realise the flush), or a 24-bar time
-   stop.  A sold symbol cools down two bars.
+   these pools snap back over the following day while shallow dips
+   and continuous rotation just pay fees into the drift.  Exits bank
+   the snapback rather than holding out for a full reversal: a +3%
+   take-profit, a trailing stop armed at +2.5% with a 1.2% gap, a
+   wide -8% stop (tight stops realise the flush), or a 32-bar time
+   stop.  A sold symbol cools down for one bar from its sell fill,
+   so a name that flushes again right after banking a bounce can be
+   re-seated without churn on the very next print.
 
 Order slippage bounds are part of the ledger discipline: buys allow
 90 bps from the decision close (the modelled 5 bps slippage plus
@@ -34,29 +35,35 @@ allow 35 bps, so a sell decided into a falling open is refused by
 the market rather than executed at a gap-down price, and is retried
 on later bars while the exit condition holds.
 
-If fills run short of the eight-trade guardrail late in a window,
-the entry threshold relaxes in steps so the guardrail is met with
-the deepest available washouts instead of churn.  Deterministic,
-standard library only, no network, no clock.
+Two guardrails for shorter windows: if fills run short of the
+eight-trade minimum by bar 36, the entry threshold relaxes to a
+0.8% washout so the minimum is met with the deepest available
+dips instead of late churn; and if equity draws down more than 6%
+from its peak, new seats are halved until it recovers, so a
+falling window cannot compound full-size seats into the drawdown.
+
+Deterministic, standard library only, no network, no clock.
 """
 import json
 import sys
 
-SEATS = 4
+SEATS = 5
 TARGET_BPS = 2490           # 24.9% of equity per seat (cap 2500)
 LOOK = 8                    # washout lookback, bars
-ENTRY_R = -0.02             # eight-bar return at or below this opens
-FULL_DEPTH = -0.04          # washout at or below this takes a full seat
-TAKE_PROFIT = 0.05
+ENTRY_R = -0.03             # eight-bar return at or below this opens
+TAKE_PROFIT = 0.03
 STOP = -0.08
-TRAIL_ARM = 0.03
-TRAIL_GAP = 0.015
-TIME_STOP = 24              # bars
-COOLDOWN = 2                # bars before re-buying a symbol just sold
+TRAIL_ARM = 0.025
+TRAIL_GAP = 0.012
+TIME_STOP = 32              # bars
+COOLDOWN = 1                # bars before re-buying a symbol just sold
 BUY_SLIPPAGE_BPS = 90
 SELL_SLIPPAGE_BPS = 35
 MIN_NOTIONAL = 1_000_000    # 1 USDC in quote units
 MIN_TRADES = 8
+FALLBACK_SEQ = 36           # relax entries from here if fills are short
+FALLBACK_R = -0.008
+BRAKE_DD = 0.06             # halve new seats beyond this drawdown
 
 
 class Bot:
@@ -70,6 +77,7 @@ class Bot:
         self.pending_sells = {}  # client_id -> symbol, for cooldown
         self.fills = 0
         self.counter = 0
+        self.peak_equity = 0
 
     def client_id(self, tag):
         self.counter += 1
@@ -112,6 +120,8 @@ class Bot:
                     self.cooldown_until[sym] = seq + COOLDOWN
             else:
                 self.pending_sells.pop(fill.get("client_id"), None)
+        self.peak_equity = max(self.peak_equity, equity)
+        drawdown = 1.0 - equity / self.peak_equity if self.peak_equity else 0.0
 
         orders = []
         sold = set()
@@ -146,8 +156,8 @@ class Bot:
 
         # ---- entries: deepest eight-bar washout first, seat by seat
         threshold = ENTRY_R
-        if seq >= 44 and self.fills < MIN_TRADES:
-            threshold = -0.01       # guardrail fallback, deepest first
+        if seq >= FALLBACK_SEQ and self.fills < MIN_TRADES + 2:
+            threshold = FALLBACK_R  # guardrail fallback, deepest first
         candidates = []
         for sym in self.symbols:
             if sym in positions or seq < self.cooldown_until.get(sym, -1):
@@ -160,13 +170,16 @@ class Bot:
         open_seats = len(positions) - len(sold)
         cash_left = cash
         seat_cap = equity * TARGET_BPS // 10_000
-        for r, sym in candidates:
+        if drawdown > BRAKE_DD:
+            seat_cap //= 2
+        if threshold == FALLBACK_R:
+            # Fallback entries are shallow dips taken only to meet
+            # the trade-count guardrail: half a seat is enough.
+            seat_cap //= 2
+        for _r, sym in candidates:
             if open_seats >= SEATS:
                 break
-            # Depth-proportional sizing: half a seat at the -2% entry
-            # threshold, scaling linearly to a full seat at -4%.
-            depth_frac = min(1.0, max(0.5, r / FULL_DEPTH))
-            notional = min(int(seat_cap * depth_frac), cash_left)
+            notional = min(seat_cap, cash_left)
             if notional < MIN_NOTIONAL:
                 break
             orders.append({
