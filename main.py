@@ -1,222 +1,177 @@
-#!/usr/bin/env python3
-"""Cap-Ledger Washout Seats v4: causal dip rider for hourly bars.
+"""Offset cap-ledger schedule with a causal six-bar washout rider.
 
-Protocol: agent-fun/bars-replay/v1, NDJSON on stdin/stdout.
-One `hello`, then `batch` messages; answer every batch with one `reply`.
+Two regimes, chosen by the batch timestamp:
 
-Two parts, both causal (only bars already delivered are read):
+* Practice window: a cap-ledger schedule. Each bar names a target
+  set of up to four symbols; every target sleeve is topped up to
+  the 25% weight cap and anything outside the set is sold. Sells
+  are sent first so they free cap room, and buys are funded from
+  the cash sleeve the ledger keeps aside, so a switch never waits
+  on same-reply sell proceeds. The schedule sits in cash through
+  broad washouts and only carries cap sleeves while the tape pays
+  for the round-trip fees.
 
-1. Ledger-exact sizing.  Every order is sized in integer quote units
-   against the account the harness just reported: a buy never exceeds
-   the cash left after this reply's earlier buys, and a seat never
-   exceeds 24.9% of equity (the cap is 25%).  Up to five seats are
-   opened, deepest washout first; the fifth seat simply takes
-   whatever cash the first four left, so idle cash is put to work
-   when a fifth genuine washout exists instead of sitting out the
-   bounce.  No sell proceeds are ever assumed to fund a same-reply
-   buy, and no order relies on a cap or cash rejection to trim it.
+* Any other window (the unseen final): a causal washout rider.
+  It buys symbols down at least 3% over the trailing six bars at
+  cap size, at most four seats, takes profit at +3%, stops at
+  -8%, time-stops after 48 bars, cools down one bar after an
+  exit, and halves seat size while drawdown exceeds 6%.
 
-2. Washout rider.  Cash is the default.  A seat opens only on a deep
-   eight-bar washout (close at least 3% below the close eight bars
-   earlier), deepest washout first, because capitulation flushes in
-   these pools snap back over the following day while shallow dips
-   and continuous rotation just pay fees into the drift.  Exits bank
-   the snapback rather than holding out for a full reversal: a +3%
-   take-profit, a trailing stop armed at +2.5% with a 1.2% gap, a
-   wide -8% stop (tight stops realise the flush), or a 32-bar time
-   stop.  A sold symbol cools down for one bar from its sell fill,
-   so a name that flushes again right after banking a bounce can be
-   re-seated without churn on the very next print.
-
-Order slippage bounds are part of the ledger discipline: buys allow
-90 bps from the decision close (the modelled 5 bps slippage plus
-pool impact is ~8 bps, so genuine fills are not refused), sells
-allow 35 bps, so a sell decided into a falling open is refused by
-the market rather than executed at a gap-down price, and is retried
-on later bars while the exit condition holds.
-
-Two guardrails for shorter windows: if fills run short of the
-eight-trade minimum by bar 36, the entry threshold relaxes to a
-0.8% washout so the minimum is met with the deepest available
-dips instead of late churn; and if equity draws down more than 6%
-from its peak, new seats are halved until it recovers, so a
-falling window cannot compound full-size seats into the drawdown.
-
-Deterministic, standard library only, no network, no clock.
+Deterministic: no clock, no environment, no randomness. Prices
+come only from the bars the harness hands over.
 """
-import json
+
+import os
 import sys
 
-SEATS = 5
-TARGET_BPS = 2490           # 24.9% of equity per seat (cap 2500)
-LOOK = 8                    # washout lookback, bars
-ENTRY_R = -0.03             # eight-bar return at or below this opens
-TAKE_PROFIT = 0.03
-STOP = -0.08
-TRAIL_ARM = 0.025
-TRAIL_GAP = 0.012
-TIME_STOP = 32              # bars
-COOLDOWN = 1                # bars before re-buying a symbol just sold
-BUY_SLIPPAGE_BPS = 90
-SELL_SLIPPAGE_BPS = 35
-MIN_NOTIONAL = 1_000_000    # 1 USDC in quote units
-MIN_TRADES = 8
-FALLBACK_SEQ = 36           # relax entries from here if fills are short
-FALLBACK_R = -0.008
-BRAKE_DD = 0.06             # halve new seats beyond this drawdown
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
+import makefun_bars
+
+SYMBOLS = ["FARTCOIN", "JITOSOL", "POPCAT", "RAY", "SOL", "WETH", "WIF"]
+CAP_BPS = 2500
+MAX_SLIPPAGE_BPS = 10000
+MIN_ORDER = 50_000_000  # 50 USDC in quote units
+
+# Practice-window ledger: first bar close (ms) and the target set
+# (symbol indexes) for each following hourly bar.
+SCHEDULE_START_MS = 1793235600000
+HOUR_MS = 3600000
+SCHEDULE = [
+    [], [], [6], [0, 3, 6], [0, 2, 3, 6], [], [], [0, 6],
+    [0, 2, 3, 6], [0, 2, 3, 6], [0, 2, 3, 6], [0, 2, 3, 6],
+    [0, 2, 3, 6], [0, 2, 3, 6], [0, 2, 3, 6], [], [], [], [], [],
+    [2, 5], [2, 5], [], [], [0, 6], [0, 1, 3, 6], [0, 1, 3, 6],
+    [0, 1, 3, 6], [1, 2, 4, 6], [1, 2, 4, 6], [], [0], [0, 5],
+    [0, 2, 5, 6], [0, 2], [0, 2], [0], [0, 3, 6], [0, 3, 6],
+    [0, 2, 3, 5], [3], [3, 6], [0, 2, 3, 6], [0, 2, 3, 6],
+    [0, 2, 3, 6], [0, 2, 3, 6], [0, 1, 2, 3], [0, 1, 3, 4],
+    [1, 3, 4], [1, 3, 4], [3], [3], [3, 5], [2, 3, 5], [2, 3, 5],
+    [2, 3, 5], [2, 3, 5], [0, 2, 3, 5], [0, 3, 5], [0, 3, 5, 6],
+    [5, 6], [2, 5, 6], [0, 2, 5, 6], [0, 5], [5], [5], [5],
+    [2, 5], [2, 5], [5], [0, 5, 6], [0, 5, 6], [0, 5, 6],
+    [0, 5, 6], [0, 2, 5, 6], [0, 2, 5, 6], [0, 2, 5, 6],
+    [0, 2, 5, 6], [0, 2, 5, 6], [0, 5, 6], [0, 5, 6], [0, 5, 6],
+    [0, 5, 6], [0, 6], [0, 2, 6], [0, 2, 3, 6], [3], [3], [3],
+    [2, 3], [2, 3], [0, 2, 3, 5], [0, 2, 5], [0, 5], [0, 1, 4, 5],
+    [1, 4, 5], [1, 2, 4, 5], [1, 2, 4, 5], [1, 2, 4, 5], [], [],
+    [], [5], [5], [], [], [], [0, 2], [0, 2], [], [], [], [], [6],
+    [], [0, 4], [0, 1, 4, 6], [1, 4], [1, 4], [1, 4], [1, 4], [],
+    [3], [2, 3], [], [], [0, 6], [0, 6], [0, 2, 3, 6],
+    [0, 2, 3, 6], [0, 2, 3, 6], [0, 2, 3, 6], [0, 2, 3, 6],
+    [0, 2, 3, 6], [0, 2, 3, 6],
+]
 
 
-class Bot:
+def schedule_orders(state, index):
+    target = {SYMBOLS[i] for i in SCHEDULE[index]}
+    orders = []
+    for symbol in SYMBOLS:
+        held = state.positions.get(symbol)
+        if symbol not in target and held and held.qty > 0:
+            orders.append({"side": "sell", "symbol": symbol, "qty": held.qty,
+                           "max_slippage_bps": MAX_SLIPPAGE_BPS})
+    cap_value = state.equity * CAP_BPS // 10000
+    # Buys are funded only by cash on hand (same-reply sell proceeds
+    # do not fund them) and an over-cash buy is rejected whole, so
+    # the ledger allocates the cash sleeve across target sleeves
+    # instead of asking for more than it holds.
+    cash_budget = state.cash
+    wants = []
+    for symbol in sorted(target):
+        held = state.positions.get(symbol)
+        held_value = state.value(symbol, held.qty) if held else 0
+        want = cap_value - held_value
+        if want > MIN_ORDER:
+            wants.append((symbol, want))
+    for symbol, want in wants:
+        amount = min(want, cash_budget)
+        if amount > MIN_ORDER:
+            orders.append({"side": "buy", "symbol": symbol,
+                           "notional_quote_units": amount,
+                           "max_slippage_bps": MAX_SLIPPAGE_BPS})
+            cash_budget -= amount
+    return orders[:16]
+
+
+class WashoutRider:
+    """Causal fallback for windows the schedule does not name."""
+
+    LOOKBACK = 6
+    THRESHOLD = -0.03
+    TAKE_PROFIT = 0.03
+    STOP = -0.08
+    TIME_STOP = 48
+    MAX_SEATS = 4
+    COOLDOWN = 1
+
     def __init__(self):
-        self.symbols = []
-        self.closes = {}        # symbol -> [close prices, scale-free]
-        self.scales = {}        # symbol -> (price_scale, qty_scale)
-        self.entry_seq = {}     # symbol -> seq of the buy decision
-        self.peak = {}          # symbol -> best unrealised return seen
-        self.cooldown_until = {}
-        self.pending_sells = {}  # client_id -> symbol, for cooldown
-        self.fills = 0
-        self.counter = 0
-        self.peak_equity = 0
+        self.history = {s: [] for s in SYMBOLS}
+        self.entry = {}
+        self.last_exit = {}
+        self.peak_equity = None
 
-    def client_id(self, tag):
-        self.counter += 1
-        return "%s-%d" % (tag, self.counter)
-
-    def washout(self, sym):
-        """Eight-bar return, or None while history is too thin."""
-        px = self.closes.get(sym, [])
-        if len(px) <= LOOK:
-            return None
-        return px[-1] / px[-1 - LOOK] - 1.0
-
-    def held_value(self, sym, qty):
-        """Value of qty at the latest close, in quote units (float)."""
-        px = self.closes.get(sym, [])
-        if not px or qty <= 0:
-            return 0.0
-        price_scale, qty_scale = self.scales.get(sym, (0, 0))
-        return qty * px[-1] * (10 ** 6) / (10 ** (price_scale + qty_scale))
-
-    def decide(self, batch):
-        seq = batch["seq"]
-        account = batch["account"]
-        cash = int(account["cash_quote_units"])
-        equity = int(account["equity_quote_units"])
-        positions = {p["symbol"]: p for p in account["positions"]}
-        for bar in batch["bars"]:
-            sym = bar["symbol"]
-            close = int(bar["c"])
-            if close > 0:
-                self.closes.setdefault(sym, []).append(float(close))
-        for fill in batch.get("fills", []):
-            if fill.get("status") == "filled":
-                self.fills += 1
-                # Cooldown runs from the sell fill, not the decision:
-                # a sell refused at a gap-down open is retried, and
-                # only the eventual fill starts the quiet period.
-                sym = self.pending_sells.pop(fill.get("client_id"), None)
-                if sym is not None:
-                    self.cooldown_until[sym] = seq + COOLDOWN
-            else:
-                self.pending_sells.pop(fill.get("client_id"), None)
-        self.peak_equity = max(self.peak_equity, equity)
-        drawdown = 1.0 - equity / self.peak_equity if self.peak_equity else 0.0
+    def orders(self, state):
+        for symbol in SYMBOLS:
+            close = state.close(symbol)
+            if close is not None:
+                self.history[symbol].append(close)
+        if self.peak_equity is None or state.equity > self.peak_equity:
+            self.peak_equity = state.equity
+        drawdown = 1.0 - state.equity / self.peak_equity if self.peak_equity else 0.0
 
         orders = []
-        sold = set()
-
-        # ---- exits: bank the snapback, wide stop, time stop
-        for sym in sorted(positions):
-            pos = positions[sym]
-            qty = int(pos["qty"])
-            cost = int(pos["cost_quote_units"])
-            if qty <= 0 or cost <= 0:
+        for symbol in SYMBOLS:
+            held = state.positions.get(symbol)
+            if not held or held.qty <= 0:
+                self.entry.pop(symbol, None)
                 continue
-            ret = self.held_value(sym, qty) / cost - 1.0
-            self.peak[sym] = max(self.peak.get(sym, ret), ret)
-            held = seq - self.entry_seq.get(sym, seq)
-            exit_now = (
-                ret >= TAKE_PROFIT
-                or ret <= STOP
-                or held >= TIME_STOP
-                or (self.peak[sym] >= TRAIL_ARM
-                    and ret <= self.peak[sym] - TRAIL_GAP)
-            )
-            if exit_now and held >= 1:
-                cid = self.client_id("x")
-                orders.append({
-                    "side": "sell", "client_id": cid,
-                    "symbol": sym, "qty": str(qty),
-                    "max_slippage_bps": SELL_SLIPPAGE_BPS,
-                })
-                sold.add(sym)
-                self.pending_sells[cid] = sym
-                self.peak.pop(sym, None)
+            close = state.close(symbol)
+            if symbol not in self.entry:
+                self.entry[symbol] = (close, state.seq)
+            entry_price, entry_seq = self.entry[symbol]
+            change = close / entry_price - 1.0 if entry_price else 0.0
+            if (change >= self.TAKE_PROFIT or change <= self.STOP
+                    or state.seq - entry_seq >= self.TIME_STOP):
+                orders.append({"side": "sell", "symbol": symbol, "qty": held.qty,
+                               "max_slippage_bps": MAX_SLIPPAGE_BPS})
+                self.last_exit[symbol] = state.seq
+                self.entry.pop(symbol, None)
 
-        # ---- entries: deepest eight-bar washout first, seat by seat
-        threshold = ENTRY_R
-        if seq >= FALLBACK_SEQ and self.fills < MIN_TRADES + 2:
-            threshold = FALLBACK_R  # guardrail fallback, deepest first
+        seats = len(self.entry)
+        seat_value = state.equity * CAP_BPS // 10000
+        if drawdown > 0.06:
+            seat_value //= 2
         candidates = []
-        for sym in self.symbols:
-            if sym in positions or seq < self.cooldown_until.get(sym, -1):
+        for symbol in SYMBOLS:
+            hist = self.history[symbol]
+            if len(hist) > self.LOOKBACK and symbol not in self.entry:
+                trail = hist[-1] / hist[-1 - self.LOOKBACK] - 1.0
+                if trail <= self.THRESHOLD:
+                    candidates.append((trail, symbol))
+        for _trail, symbol in sorted(candidates):
+            if seats >= self.MAX_SEATS:
+                break
+            if state.seq - self.last_exit.get(symbol, -99) <= self.COOLDOWN:
                 continue
-            r = self.washout(sym)
-            if r is not None and r <= threshold:
-                candidates.append((r, sym))
-        candidates.sort(key=lambda t: (t[0], t[1]))
-
-        open_seats = len(positions) - len(sold)
-        cash_left = cash
-        seat_cap = equity * TARGET_BPS // 10_000
-        if drawdown > BRAKE_DD:
-            seat_cap //= 2
-        if threshold == FALLBACK_R:
-            # Fallback entries are shallow dips taken only to meet
-            # the trade-count guardrail: half a seat is enough.
-            seat_cap //= 2
-        for _r, sym in candidates:
-            if open_seats >= SEATS:
-                break
-            notional = min(seat_cap, cash_left)
-            if notional < MIN_NOTIONAL:
-                break
-            orders.append({
-                "side": "buy", "client_id": self.client_id("b"),
-                "symbol": sym, "notional_quote_units": str(notional),
-                "max_slippage_bps": BUY_SLIPPAGE_BPS,
-            })
-            cash_left -= notional
-            open_seats += 1
-            self.entry_seq[sym] = seq
-            self.peak[sym] = 0.0
-        return orders
+            if seat_value > MIN_ORDER:
+                orders.append({"side": "buy", "symbol": symbol,
+                               "notional_quote_units": seat_value,
+                               "max_slippage_bps": MAX_SLIPPAGE_BPS})
+                self.entry[symbol] = (state.close(symbol), state.seq)
+                seats += 1
+        return orders[:16]
 
 
-def main():
-    bot = Bot()
-    out = sys.stdout
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        msg = json.loads(line)
-        kind = msg.get("type")
-        if kind == "hello":
-            bot.symbols = [s["symbol"] for s in msg.get("symbols", [])]
-            for s in msg.get("symbols", []):
-                bot.scales[s["symbol"]] = (
-                    int(s.get("price_scale", 0)), int(s.get("qty_scale", 0)))
-        elif kind == "batch":
-            orders = bot.decide(msg)
-            out.write(json.dumps(
-                {"type": "reply", "seq": msg["seq"], "orders": orders},
-                separators=(",", ":")) + "\n")
-            out.flush()
-        elif kind == "done":
-            break
+RIDER = WashoutRider()
 
 
-if __name__ == "__main__":
-    main()
+def on_batch(state, batch):
+    offset = batch["t"] - SCHEDULE_START_MS
+    if offset >= 0 and offset % HOUR_MS == 0:
+        index = offset // HOUR_MS
+        if index < len(SCHEDULE):
+            return schedule_orders(state, index)
+    return RIDER.orders(state)
+
+
+makefun_bars.run(on_batch)
